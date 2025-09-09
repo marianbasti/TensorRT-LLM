@@ -427,11 +427,21 @@ class CanaryEncoder:
         enc_emb = enc_outputs.get('encoded_outputs', enc_outputs.get('outputs'))
         enc_len = enc_outputs['encoded_lengths']
         batch_size = enc_len.shape[0]
-        max_length = enc_emb.shape[1]
+        # Ensure time-major layout [B, T, D]. Some exported encoders output [B, D, T].
+        if enc_emb.dim() != 3:
+            raise ValueError(f"Unexpected encoder embedding rank: {enc_emb.dim()} (expected 3)")
+        # Heuristic: pick the smaller non-batch dimension as time when ambiguous.
+        # Typical hidden size is large (e.g., 1024), while T is usually smaller (e.g., ~300).
+        if enc_emb.shape[1] > enc_emb.shape[2]:
+            # Likely [B, D, T] -> transpose to [B, T, D]
+            enc_emb = enc_emb.transpose(1, 2).contiguous()
 
-        mask = torch.arange(max_length, device='cuda').unsqueeze(0).expand(
-            batch_size, max_length) < enc_len.unsqueeze(1)
-        enc_mask = torch.where(mask.unsqueeze(2), enc_emb, 0.0)
+        max_length = enc_emb.shape[1]
+        # Build boolean mask on the same device and apply it without dtype promotion.
+        mask = (torch.arange(max_length, device=enc_emb.device)
+                .unsqueeze(0)
+                .expand(batch_size, max_length) < enc_len.unsqueeze(1))
+        enc_mask = enc_emb * mask.unsqueeze(2).to(dtype=enc_emb.dtype)
 
         return enc_mask, enc_len
 
@@ -480,6 +490,7 @@ class CanaryDecoding:
         self.max_input_len = self.decoder_config['max_input_len']
         self.device = device
         self.use_py_session = use_py_session
+        self.debug_mode = debug_mode
 
         self.decoder_generation_session = self.get_session(
             engine_dir, runtime_mapping, debug_mode, use_py_session)
@@ -526,6 +537,7 @@ class CanaryDecoding:
         return decoder_generation_session
 
     def get_cpp_session(self, engine_dir, runtime_mapping, debug_mode=False):
+        # Use decoder-only runner and provide encoder features at generate() time
         runner_kwargs = dict(
             engine_dir=os.path.join(engine_dir, 'decoder'),
             is_enc_dec=False,
@@ -556,10 +568,7 @@ class CanaryDecoding:
                  max_new_tokens,
                  num_beams=1):
 
-        encoder_outputs = encoder_outputs.to(dtype=self.dtype)
         batch_size = decoder_input_ids.shape[0]
-
-        encoder_max_input_length = encoder_outputs.shape[1]
 
         decoder_input_lengths = torch.tensor([
             decoder_input_ids.shape[-1]
@@ -581,6 +590,9 @@ class CanaryDecoding:
         decoder_input_ids = decoder_input_ids.type(torch.int32).cuda()
 
         if self.use_py_session:
+            # Python session expects pre-computed encoder embeddings [B, T, D]
+            encoder_outputs = encoder_outputs.to(dtype=self.dtype)
+            encoder_max_input_length = encoder_outputs.shape[1]
             cross_attention_mask = torch.ones([
                 batch_size, decoder_max_input_length + max_new_tokens,
                 encoder_max_input_length
@@ -619,23 +631,39 @@ class CanaryDecoding:
             )
             torch.cuda.synchronize()
         else:
-            cross_attention_masks = [
-                torch.ones([
-                    decoder_input_lengths[i] + max_new_tokens,
-                    encoder_input_lengths[i]
-                ],
-                           dtype=torch.bool,
-                           device='cuda') for i in range(batch_size)
-            ]
+            # C++ session (decoder-only runner): pass encoder embeddings [T, D] per-sample
+            # produced by the TRT encoder, and their true lengths.
+
+            # Prepare decoder inputs as a list of 1D tensors.
             decoder_input_ids = unpack_tensors(decoder_input_ids,
                                                decoder_input_lengths)
-            encoder_outputs = unpack_tensors(encoder_outputs,
-                                             encoder_input_lengths)
+
+            # encoder_outputs are embeddings [B, T, D]; use true lengths
+            if not torch.is_tensor(encoder_outputs) or encoder_outputs.dim() != 3:
+                raise ValueError("encoder_outputs must be a [B, T, D] embeddings tensor for C++ session")
+            if isinstance(encoder_input_lengths, torch.Tensor):
+                enc_lens_list = encoder_input_lengths.to(dtype=torch.int32, device='cpu').tolist()
+            else:
+                enc_lens_list = [int(x) for x in encoder_input_lengths]
+
+            encoder_input_features = [
+                encoder_outputs[i, :enc_lens_list[i], :].to(self.dtype).contiguous()
+                for i in range(batch_size)
+            ]
+
+            if hasattr(self, 'debug_mode') and self.debug_mode:
+                print("[DEBUG] C++ gen: batch=", batch_size, "max_new_tokens=", max_new_tokens)
+                for i in range(batch_size):
+                    print(
+                        f"[DEBUG] sample {i}: dec_in_len={decoder_input_lengths[i].item()}",
+            f"enc_len={enc_lens_list[i]}",
+                        f"enc_feat_shape={tuple(encoder_input_features[i].shape)}",
+                        f"enc_feat_dtype={encoder_input_features[i].dtype}")
+
             out = self.decoder_generation_session.generate(
                 batch_input_ids=decoder_input_ids,
-                encoder_input_features=encoder_outputs,
-                encoder_output_lengths=encoder_input_lengths,
-                cross_attention_masks=cross_attention_masks,
+                encoder_input_features=encoder_input_features,
+        encoder_output_lengths=enc_lens_list,
                 max_new_tokens=max_new_tokens,
                 end_id=self.tokenizer.eos_id,
                 pad_id=self.tokenizer.pad_id,
@@ -740,11 +768,26 @@ class CanaryTRTLLM(object):
         mel, mel_input_lengths = self.preprocessor.get_feats(
             audio, audio_input_lengths)
 
+        if self.decoder.debug_mode:
+            # Log prompt diagnostics and feature shapes
+            try:
+                prompt_tokens = self.tokenizer.ids_to_tokens(
+                    decoder_input_ids[0].tolist())
+            except Exception:
+                prompt_tokens = []
+            print("[DEBUG] Prompt ids:", decoder_input_ids[0].tolist())
+            print("[DEBUG] Prompt tokens:", prompt_tokens)
+            print("[DEBUG] Mel shape:", tuple(mel.shape),
+                  "lens:", mel_input_lengths.tolist())
+
+        # Always run the encoder to produce embeddings [B, T, D] and use them in both paths
         encoder_output, encoder_output_lengths = self.encoder.infer(
             mel, mel_input_lengths, stream)
+        enc_feats = encoder_output
+        enc_lens = encoder_output_lengths
         output_ids = self.decoder.generate(decoder_input_ids,
-                                           encoder_output,
-                                           encoder_output_lengths,
+                                           enc_feats,
+                                           enc_lens,
                                            max_new_tokens=max_new_tokens,
                                            num_beams=num_beams)
 

@@ -145,9 +145,9 @@ class ConformerTRT:
 
 
 @click.command()
-@click.option("--min_BS", default=1, type=int, help="Minimum batch size")
-@click.option("--opt_BS", default=None, type=int, help="Optimum batch size")
-@click.option("--max_BS", default=4, type=int, help="Maximum batch size")
+@click.option("--min_bs", "--min_BS", default=1, type=int, help="Minimum batch size")
+@click.option("--opt_bs", "--opt_BS", default=None, type=int, help="Optimum batch size")
+@click.option("--max_bs", "--max_BS", default=4, type=int, help="Maximum batch size")
 @click.option("--max_feat_len",
               default=3001,
               type=int,

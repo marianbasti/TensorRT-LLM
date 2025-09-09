@@ -206,11 +206,14 @@ class CanaryModel:
                 enc_graph = gs.import_onnx(onnx.load(tmp_export_file))
                 enc_outputs = enc_graph.outputs[0]
                 enc_len = enc_graph.outputs[1]
-                Y = gs.Variable(name='encoded_outputs', dtype=np.float32, shape=(None, None, 1024))
+                enc_dim = int(self.config['enc_hidden_size'])
+                Y = gs.Variable(name='encoded_outputs', dtype=np.float32, shape=(None, None, enc_dim))
 
                 if isinstance(self.model.encoder_decoder_proj, torch.nn.Linear):
-                    proj_w=self.model.encoder_decoder_proj.weight.data.clone()
-                    proj_b=self.model.encoder_decoder_proj.bias.data.clone()
+                    proj_w = self.model.encoder_decoder_proj.weight.data.clone()
+                    proj_b = self.model.encoder_decoder_proj.bias.data.clone()
+                    # The exported encoder typically outputs [B, D_in, T]. Bring to [B, T, D_in],
+                    # then apply MatMul with W:[D_in, D_out] to get [B, T, D_out], and add bias.
                     x = gs.Variable(name='x')
                     w = gs.Constant(name='w', values=proj_w.transpose(1, 0).cpu().numpy())
                     b = gs.Constant(name='b', values=proj_b.cpu().numpy())
@@ -221,8 +224,8 @@ class CanaryModel:
                     enc_graph.nodes.append(gs.Node(op="Add", inputs=[mul_out, b], outputs=[Y]))
 
                 elif isinstance(self.model.encoder_decoder_proj, torch.nn.Identity):
-                    enc_graph.nodes.append(
-                        gs.Node(op="Identity", inputs=[enc_outputs], outputs=[Y]))
+                    # Identity mapping but rename the output to encoded_outputs with the expected shape
+                    enc_graph.nodes.append(gs.Node(op="Identity", inputs=[enc_outputs], outputs=[Y]))
                 else:
                     raise AssertionError(f"Projection layer {type(self.model.encoder_decoder_proj)} is not supported.")
 
